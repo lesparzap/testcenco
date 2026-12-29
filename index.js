@@ -1,15 +1,20 @@
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { json } from 'node:stream/consumers';
 
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.PORT ?? 3000);
 const DB_FILE = process.env.DB_FILE ?? join(import.meta.dirname, 'campaigns.db');
 
+const MAX_BODY_BYTES = 100 * 1024;
+const DEFAULT_LIMIT = 50;
+const MAX_LIMIT = 200;
+// node:sqlite es síncrono: mientras espera un bloqueo, el servidor no atiende otras peticiones.
+const LOCK_TIMEOUT_MS = 2000;
+
 // --- Base de datos ---
 
-const db = new DatabaseSync(DB_FILE);
+const db = new DatabaseSync(DB_FILE, { timeout: LOCK_TIMEOUT_MS });
 db.exec(`
   CREATE TABLE IF NOT EXISTS campaigns (
     campaignId   INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -23,15 +28,17 @@ db.exec(`
   ) STRICT
 `);
 
+const SQLITE_BUSY = 5;
 const SQLITE_CONSTRAINT_PRIMARYKEY = 1555;
 
+const FILTER = `
+  WHERE (:status IS NULL OR status = :status)
+    AND (:sellerId IS NULL OR sellerId = :sellerId)
+`;
+
 const queries = {
-  list: db.prepare(`
-    SELECT * FROM campaigns
-    WHERE (:status IS NULL OR status = :status)
-      AND (:sellerId IS NULL OR sellerId = :sellerId)
-    ORDER BY campaignId
-  `),
+  list: db.prepare(`SELECT * FROM campaigns ${FILTER} ORDER BY campaignId LIMIT :limit OFFSET :offset`),
+  count: db.prepare(`SELECT COUNT(*) AS total FROM campaigns ${FILTER}`),
   find: db.prepare('SELECT * FROM campaigns WHERE campaignId = ?'),
   insert: db.prepare(`
     INSERT INTO campaigns (campaignId, campaignName, sellerId, amount, moneda, status, createdAt, endingAt)
@@ -98,13 +105,45 @@ function validate({ campaignId, ...data }) {
   if (Object.keys(details).length > 0) throw new HttpError(400, 'Datos inválidos', { details });
 }
 
+function parsePagination(query) {
+  const details = {};
+  const read = (name, fallback, min, max) => {
+    const raw = query.get(name);
+    if (raw === null) return fallback;
+    const value = /^\d+$/.test(raw) ? Number(raw) : NaN;
+    if (!(value >= min && value <= max)) details[name] = `debe ser un entero entre ${min} y ${max}`;
+    return value;
+  };
+  const page = {
+    limit: read('limit', DEFAULT_LIMIT, 1, MAX_LIMIT),
+    offset: read('offset', 0, 0, Number.MAX_SAFE_INTEGER),
+  };
+  if (Object.keys(details).length > 0) throw new HttpError(400, 'Parámetros inválidos', { details });
+  return page;
+}
+
 async function readBody(req) {
+  // Exigir JSON también impide que otro sitio web escriba en la API desde el navegador sin preflight CORS.
+  const mediaType = req.headers['content-type']?.split(';')[0].trim().toLowerCase();
+  if (mediaType !== 'application/json') throw new HttpError(415, 'Content-Type debe ser application/json');
+
+  const chunks = [];
+  let size = 0;
+  // Sin destroyOnReturn: false, salir del bucle cerraría el socket antes de poder responder 413.
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) {
+      req.resume();
+      throw new HttpError(413, `El cuerpo supera el máximo de ${MAX_BODY_BYTES} bytes`);
+    }
+    chunks.push(chunk);
+  }
+
   let body;
   try {
-    body = await json(req);
-  } catch (error) {
-    if (error instanceof SyntaxError) throw new HttpError(400, 'El cuerpo no es JSON válido');
-    throw error;
+    body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw new HttpError(400, 'El cuerpo no es JSON válido');
   }
   if (body === null || typeof body !== 'object' || Array.isArray(body)) {
     throw new HttpError(400, 'El cuerpo debe ser un objeto JSON');
@@ -125,7 +164,12 @@ function findOrFail(id) {
 
 function listCampaigns({ query }) {
   const filters = { status: query.get('status'), sellerId: query.get('sellerId') };
-  return { status: 200, body: queries.list.all(filters) };
+  const page = parsePagination(query);
+  return {
+    status: 200,
+    body: queries.list.all({ ...filters, ...page }),
+    headers: { 'X-Total-Count': queries.count.get(filters).total },
+  };
 }
 
 async function createCampaign({ req }) {
@@ -199,6 +243,8 @@ const server = createServer(async (req, res) => {
     if (error instanceof HttpError) {
       const { status, message, details, headers } = error;
       send(res, { status, headers, body: { error: message, details } });
+    } else if ((error.errcode & 0xff) === SQLITE_BUSY) {
+      send(res, { status: 503, headers: { 'Retry-After': 1 }, body: { error: 'Base de datos ocupada, reintenta' } });
     } else {
       console.error(error);
       send(res, { status: 500, body: { error: 'Error interno' } });
@@ -206,4 +252,6 @@ const server = createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, HOST, () => console.log(`API escuchando en http://${HOST}:${PORT}/campaigns`));
+server.listen(PORT, HOST, () => {
+  console.log(`API escuchando en http://${HOST}:${server.address().port}/campaigns`);
+});
