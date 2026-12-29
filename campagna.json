@@ -1,0 +1,10 @@
+{ 
+    "campaignId": 1009, 
+    "campaignName": "Promo Cyber Monday", 
+    "sellerId": 98421, 
+    "amount": 150000,
+    "moneda": "CLP",  
+    "status": "ACTIVE", 
+    "createdAt": "2027-06-10 14:30:00",
+    "endingAt" : "2027-12-10 14:30:00"
+}
