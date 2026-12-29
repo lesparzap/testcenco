@@ -129,15 +129,12 @@ async function readBody(req) {
 
   const chunks = [];
   let size = 0;
-  // Sin destroyOnReturn: false, salir del bucle cerraría el socket antes de poder responder 413.
-  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+  // El excedente se descarta, pero se lee completo: responder antes puede cortar la conexión del cliente.
+  for await (const chunk of req) {
     size += chunk.length;
-    if (size > MAX_BODY_BYTES) {
-      req.resume();
-      throw new HttpError(413, `El cuerpo supera el máximo de ${MAX_BODY_BYTES} bytes`);
-    }
-    chunks.push(chunk);
+    if (size <= MAX_BODY_BYTES) chunks.push(chunk);
   }
+  if (size > MAX_BODY_BYTES) throw new HttpError(413, `El cuerpo supera el máximo de ${MAX_BODY_BYTES} bytes`);
 
   let body;
   try {

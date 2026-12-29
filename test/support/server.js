@@ -20,7 +20,8 @@ export const base = {
 // Levanta la API real antes de cada prueba, con una base temporal y un puerto libre propios.
 export function useServer() {
   const dir = mkdtempSync(join(tmpdir(), 'campaigns-'));
-  const server = { dbFile: null, call, restart };
+  // expectedStderr: patrón que debe aparecer en stderr; si es null, stderr debe quedar vacío.
+  const server = { dbFile: null, port: null, expectedStderr: null, call, restart };
   let child, url, stderr, count = 0;
 
   function start() {
@@ -34,7 +35,9 @@ export function useServer() {
       child.stdout.on('data', (data) => {
         stdout += data;
         url = /http:\/\/[\d.]+:\d+/.exec(stdout)?.[0];
-        if (url) resolve();
+        if (!url) return;
+        server.port = Number(new URL(url).port);
+        resolve();
       });
       child.once('exit', () => reject(new Error(`el servidor terminó sin escuchar: ${stderr}`)));
     });
@@ -43,7 +46,7 @@ export function useServer() {
   function stop() {
     return new Promise((resolve) => {
       if (child.exitCode !== null || child.signalCode !== null) return resolve();
-      child.once('exit', resolve);
+      child.once('close', resolve);
       child.kill();
     });
   }
@@ -55,18 +58,25 @@ export function useServer() {
 
   async function call(method, path, body, contentType = 'application/json') {
     const raw = typeof body === 'string' ? body : body && JSON.stringify(body);
-    const res = await fetch(url + path, { method, body: raw, headers: raw ? { 'content-type': contentType } : {} });
+    const res = await fetch(url + path, {
+      method,
+      body: raw,
+      headers: raw ? { 'content-type': contentType } : {},
+      signal: AbortSignal.timeout(5000),
+    });
     const text = await res.text();
     return { status: res.status, headers: res.headers, body: text ? JSON.parse(text) : null };
   }
 
   beforeEach(async () => {
     server.dbFile = join(dir, `${++count}.db`);
+    server.expectedStderr = null;
     await start();
   });
   afterEach(async () => {
     await stop();
-    assert.equal(stderr, '', 'el servidor no debe escribir en stderr');
+    if (server.expectedStderr) assert.match(stderr, server.expectedStderr);
+    else assert.equal(stderr, '', 'el servidor no debe escribir en stderr');
   });
   after(() => rmSync(dir, { recursive: true, force: true }));
 
